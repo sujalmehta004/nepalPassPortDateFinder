@@ -21,35 +21,6 @@ let sessionState = {
   userAgent    : 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36',
 };
 
-// ─── Global Job Store (persists across requests) ──────────────────────────────
-// officeId → { officeName, districtName, intervalSecs, recipients,
-//              status, slots, intervalId, secondsLeft,
-//              alreadyNotified, bypassPrompt, lastError }
-const searchJobs = new Map();
-
-// ─── SSE Clients ──────────────────────────────────────────────────────────────
-const sseClients = new Set();
-
-function broadcastSSE(eventName, data) {
-  const payload = `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`;
-  for (const res of sseClients) {
-    try { res.write(payload); } catch { sseClients.delete(res); }
-  }
-}
-
-function serializeJob(officeId, job) {
-  return {
-    officeId,
-    officeName   : job.officeName,
-    districtName : job.districtName,
-    status       : job.status,
-    slots        : job.slots,
-    secondsLeft  : job.secondsLeft,
-    isRunning    : !!job.intervalId,
-    lastError    : job.lastError,
-  };
-}
-
 // ─── Nodemailer ───────────────────────────────────────────────────────────────
 const transporter = nodemailer.createTransport({
   service: 'gmail',
@@ -178,231 +149,6 @@ async function sendAvailabilityEmail(recipients, officeName, availableDates) {
   });
 }
 
-// ─── Server-side scan logic ───────────────────────────────────────────────────
-async function serverScanOffice(officeId) {
-  const job = searchJobs.get(officeId);
-  if (!job) return;
-
-  const today = new Date();
-
-  function buildDateList(nonWorkingSet) {
-    const dates = [];
-    const endOfCur = new Date(today.getFullYear(), today.getMonth() + 1, 0).getDate();
-    for (let d = today.getDate(); d <= endOfCur; d++) {
-      const s = new Date(today.getFullYear(), today.getMonth(), d).toISOString().split('T')[0];
-      if (!nonWorkingSet.has(s)) dates.push(s);
-    }
-    const nextM = new Date(today.getFullYear(), today.getMonth() + 1, 1);
-    const endOfNext = new Date(nextM.getFullYear(), nextM.getMonth() + 1, 0).getDate();
-    for (let d = 1; d <= endOfNext; d++) {
-      const s = new Date(nextM.getFullYear(), nextM.getMonth(), d).toISOString().split('T')[0];
-      if (!nonWorkingSet.has(s)) dates.push(s);
-    }
-    return dates;
-  }
-
-  try {
-    // 1. Non-working days
-    const nwResp = await axios.get(
-      `https://online.nepalpassport.gov.np/appointment-management-service/external/public/findNonWorkingDays?serviceID=41&providerID=${officeId}&startDate=${today.toISOString().split('T')[0]}`,
-      { headers: buildHeaders(), validateStatus: () => true }
-    );
-
-    if (isWafBlocked(nwResp.data)) {
-      job.status    = 'error';
-      job.lastError = 'WAF CAPTCHA block — re-paste cookies in the app.';
-      broadcastSSE('job-update', serializeJob(officeId, job));
-      return;
-    }
-
-    const nonWorking  = new Set(nwResp.data?.data?.localDates || []);
-    const datesToScan = buildDateList(nonWorking);
-    const available   = [];
-    const CHUNK       = 8;
-
-    // 2. Check free slots for each date
-    for (let i = 0; i < datesToScan.length; i += CHUNK) {
-      const chunk   = datesToScan.slice(i, i + CHUNK);
-      const fetches = chunk.map(async date => {
-        try {
-          const sr = await axios.get(
-            `https://online.nepalpassport.gov.np/appointment-management-service/external/public/freeTimeSlots?serviceID=41&providerID=${officeId}&startDate=${date}`,
-            { headers: buildHeaders(), timeout: 8000, validateStatus: () => true }
-          );
-          if (sr.data?.data?.length > 0) return { date, slots: sr.data.data };
-        } catch {}
-        return null;
-      });
-      available.push(...(await Promise.all(fetches)).filter(Boolean));
-    }
-    available.sort((a, b) => new Date(a.date) - new Date(b.date));
-
-    if (available.length > 0) {
-      job.slots  = available;
-      job.status = 'slots-found';
-
-      // Email alert (once per job start cycle)
-      if (!job.alreadyNotified && job.recipients && job.recipients.length > 0) {
-        job.alreadyNotified = true;
-        sendAvailabilityEmail(job.recipients, job.officeName, available).catch(e =>
-          console.error('[email error]', e.message)
-        );
-      }
-
-      if (!job.bypassPrompt) {
-        // Pause the interval — browser will show "Continue?" modal
-        clearInterval(job.intervalId);
-        job.intervalId = null;
-        broadcastSSE('slots-found-prompt', serializeJob(officeId, job));
-      } else {
-        // Keep running — just push update
-        broadcastSSE('slots-found-bypass', serializeJob(officeId, job));
-      }
-    } else {
-      job.status = 'no-slots';
-      job.slots  = [];
-      job.lastError = null;
-      broadcastSSE('job-update', serializeJob(officeId, job));
-    }
-  } catch (e) {
-    job.status    = 'error';
-    job.lastError = e.message;
-    broadcastSSE('job-update', serializeJob(officeId, job));
-  }
-}
-
-function startJobInterval(officeId) {
-  const job = searchJobs.get(officeId);
-  if (!job || job.intervalId) return;
-
-  const secs      = job.intervalSecs || 10;
-  job.secondsLeft = secs;
-  job.status      = 'searching';
-  broadcastSSE('job-update', serializeJob(officeId, job));
-
-  // Run first scan immediately
-  serverScanOffice(officeId);
-
-  job.intervalId = setInterval(async () => {
-    job.secondsLeft--;
-    if (job.secondsLeft <= 0) {
-      job.secondsLeft = secs;
-      await serverScanOffice(officeId);
-    } else {
-      broadcastSSE('tick', { officeId, secondsLeft: job.secondsLeft });
-    }
-  }, 1000);
-}
-
-// ─── API: SSE Stream ──────────────────────────────────────────────────────────
-app.get('/api/events', (req, res) => {
-  res.setHeader('Content-Type',  'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache');
-  res.setHeader('Connection',    'keep-alive');
-  res.setHeader('X-Accel-Buffering', 'no'); // nginx: disable buffering
-  res.flushHeaders();
-
-  // Immediately send current state of all jobs to the new client
-  searchJobs.forEach((job, officeId) => {
-    res.write(`event: job-update\ndata: ${JSON.stringify(serializeJob(officeId, job))}\n\n`);
-  });
-
-  // Keep-alive ping every 25 s
-  const ping = setInterval(() => {
-    try { res.write(': ping\n\n'); } catch { clearInterval(ping); sseClients.delete(res); }
-  }, 25000);
-
-  sseClients.add(res);
-  req.on('close', () => { sseClients.delete(res); clearInterval(ping); });
-});
-
-// ─── API: Get all jobs ────────────────────────────────────────────────────────
-app.get('/api/job/all', (_req, res) => {
-  const result = {};
-  searchJobs.forEach((job, id) => { result[id] = serializeJob(id, job); });
-  res.json(result);
-});
-
-// ─── API: Start a job ─────────────────────────────────────────────────────────
-app.post('/api/job/start', (req, res) => {
-  const { officeId, officeName, districtName, intervalSecs, recipients } = req.body;
-  if (!officeId || !officeName)
-    return res.status(400).json({ error: 'officeId and officeName required' });
-
-  let job = searchJobs.get(officeId);
-
-  if (job && job.intervalId)
-    return res.json({ ok: true, message: 'Already running' });
-
-  if (!job) {
-    job = {
-      officeName,
-      districtName      : districtName || '',
-      intervalSecs      : Math.max(2, parseInt(intervalSecs) || 10),
-      recipients        : recipients || [],
-      status            : 'idle',
-      slots             : [],
-      intervalId        : null,
-      secondsLeft       : 0,
-      alreadyNotified   : false,
-      bypassPrompt      : false,
-      lastError         : null,
-    };
-    searchJobs.set(officeId, job);
-  } else {
-    // Re-start: update params but keep slot history
-    job.officeName      = officeName;
-    job.districtName    = districtName    || job.districtName;
-    job.intervalSecs    = Math.max(2, parseInt(intervalSecs) || job.intervalSecs);
-    job.recipients      = recipients      || job.recipients;
-    job.alreadyNotified = false;
-    job.bypassPrompt    = false;
-    job.lastError       = null;
-  }
-
-  startJobInterval(officeId);
-  res.json({ ok: true });
-});
-
-// ─── API: Stop a job ──────────────────────────────────────────────────────────
-app.post('/api/job/stop', (req, res) => {
-  const { officeId } = req.body;
-  const job = searchJobs.get(officeId);
-  if (!job) return res.json({ ok: true });
-
-  clearInterval(job.intervalId);
-  job.intervalId   = null;
-  job.status       = 'idle';
-  job.secondsLeft  = 0;
-  job.bypassPrompt = false;
-
-  broadcastSSE('job-update', serializeJob(officeId, job));
-  res.json({ ok: true });
-});
-
-// ─── API: Remove a job entirely (office removed from table) ──────────────────
-app.delete('/api/job/:officeId', (req, res) => {
-  const { officeId } = req.params;
-  const job = searchJobs.get(officeId);
-  if (job) { clearInterval(job.intervalId); searchJobs.delete(officeId); }
-  broadcastSSE('job-removed', { officeId });
-  res.json({ ok: true });
-});
-
-// ─── API: Continue live updates (bypass future prompts) ───────────────────────
-app.post('/api/job/bypass-prompt', (req, res) => {
-  const { officeId } = req.body;
-  const job = searchJobs.get(officeId);
-  if (!job) return res.status(404).json({ error: 'Job not found' });
-
-  job.bypassPrompt    = true;
-  job.alreadyNotified = false; // allow future email alerts after new slots appear
-
-  if (!job.intervalId) startJobInterval(officeId);
-
-  res.json({ ok: true });
-});
-
 // ─── Proxy: CAPTCHA image ─────────────────────────────────────────────────────
 app.get('/api/captcha.gif', async (req, res) => {
   try {
@@ -526,7 +272,7 @@ app.get('/api/providers', async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-// ─── Available slots (kept for compatibility, but server jobs now call directly) ─
+// ─── Available slots ──────────────────────────────────────────────────────────
 app.get('/api/available-slots', async (req, res) => {
   const { providerIds, providerNames } = req.query;
   if (!providerIds) return res.status(400).json({ error: 'providerIds required' });
@@ -589,11 +335,11 @@ app.get('/api/available-slots', async (req, res) => {
 
 // ─── Send email (manual trigger) ─────────────────────────────────────────────
 app.post('/api/send-email', async (req, res) => {
-  const { recipients, officeName } = req.body;
+  const { recipients, officeName, availableDates } = req.body;
   if (!recipients || !recipients.length || !officeName)
     return res.status(400).json({ error: 'recipients, officeName required' });
   try {
-    await sendAvailabilityEmail(recipients, officeName);
+    await sendAvailabilityEmail(recipients, officeName, availableDates);
     res.json({ ok: true });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });

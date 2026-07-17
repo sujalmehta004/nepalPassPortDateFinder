@@ -48,111 +48,16 @@ document.addEventListener('DOMContentLoaded', () => {
   let activeMonitoredItems = [];
   let resolvedOffices      = [];
 
-  // Client-side mirror of server job state (populated via SSE + /api/job/all)
+  // Browser-side search states
   let officeStates = {};
+  let alreadyNotified = new Set();
+  let bypassPromptOffices = new Set();
 
   // Office ID waiting for user's "Continue / Cancel" decision
   let promptTriggerOfficeId = null;
 
   const DEFAULT_EMAILS  = ['internationaldigital.mail@gmail.com', 'sujalmehta.mail@gmail.com'];
   let emailRecipients   = [...DEFAULT_EMAILS];
-
-  // ── Server-Sent Events ────────────────────────────────────────────────────
-  let eventSource = null;
-
-  function connectSSE() {
-    if (eventSource) eventSource.close();
-
-    eventSource = new EventSource('/api/events');
-
-    // job-update: status changed (searching, no-slots, error, idle)
-    eventSource.addEventListener('job-update', e => {
-      const data = JSON.parse(e.data);
-      officeStates[data.officeId] = {
-        status      : data.status,
-        slots       : data.slots,
-        secondsLeft : data.secondsLeft,
-        isRunning   : data.isRunning,
-        lastError   : data.lastError,
-      };
-      renderTable();
-    });
-
-    // tick: countdown update (fast, no full re-render)
-    eventSource.addEventListener('tick', e => {
-      const { officeId, secondsLeft } = JSON.parse(e.data);
-      if (officeStates[officeId]) officeStates[officeId].secondsLeft = secondsLeft;
-      const row = resultsTbody.querySelector(`tr[data-office-id="${officeId}"]`);
-      if (row) {
-        const badge = row.querySelector('.status-badge-pill');
-        if (badge) badge.textContent = `Scanning (${secondsLeft}s)`;
-      }
-    });
-
-    // slots-found-prompt: dates found, server paused loop — ask user
-    eventSource.addEventListener('slots-found-prompt', e => {
-      const data = JSON.parse(e.data);
-      officeStates[data.officeId] = {
-        status      : data.status,
-        slots       : data.slots,
-        secondsLeft : 0,
-        isRunning   : false,
-        lastError   : null,
-      };
-      renderTable();
-      playNotificationSound();
-
-      promptTriggerOfficeId = data.officeId;
-      modalLivePrompt.classList.remove('hidden');
-      showToast(`📅 Slots found at ${data.officeName}!`, 'success');
-    });
-
-    // slots-found-bypass: dates found, loop still running (user said Continue)
-    eventSource.addEventListener('slots-found-bypass', e => {
-      const data = JSON.parse(e.data);
-      officeStates[data.officeId] = {
-        status      : data.status,
-        slots       : data.slots,
-        secondsLeft : data.secondsLeft,
-        isRunning   : data.isRunning,
-        lastError   : null,
-      };
-      renderTable();
-      playNotificationSound();
-      showToast(`📅 New dates still available at ${data.officeName} — still scanning…`, 'success');
-    });
-
-    // job-removed: office deleted from server
-    eventSource.addEventListener('job-removed', e => {
-      const { officeId } = JSON.parse(e.data);
-      delete officeStates[officeId];
-      renderTable();
-    });
-
-    eventSource.onerror = () => {
-      // auto-reconnects, no action needed
-    };
-  }
-
-  // Load current server job states on startup / reconnect
-  async function loadJobsFromServer() {
-    try {
-      const r = await fetch('/api/job/all');
-      const allJobs = await r.json();
-      Object.entries(allJobs).forEach(([officeId, job]) => {
-        officeStates[officeId] = {
-          status      : job.status,
-          slots       : job.slots,
-          secondsLeft : job.secondsLeft,
-          isRunning   : job.isRunning,
-          lastError   : job.lastError,
-        };
-      });
-      renderTable();
-    } catch (e) {
-      console.warn('Could not load server jobs:', e.message);
-    }
-  }
 
   // ── Tab Management ────────────────────────────────────────────────────────
   tabBtns.forEach(btn => {
@@ -266,10 +171,6 @@ document.addEventListener('DOMContentLoaded', () => {
       badgeDot.className     = 'badge-dot bad';
       badgeLabel.textContent = 'Error';
     }
-
-    // Always connect SSE and load job state from server
-    connectSSE();
-    await loadJobsFromServer();
   }
 
   // ── Apply cookies ─────────────────────────────────────────────────────────
@@ -386,7 +287,7 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     } catch (e) {
       searchPlacesInput.placeholder = 'Failed to load search index';
-      showToast('Preloading failed: ' + e.message, 'danger');
+      showToast('Failed to load locations: ' + e.message, 'danger');
     }
   }
 
@@ -471,10 +372,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   async function resolveMonitoredPlaces() {
     if (activeMonitoredItems.length === 0) {
-      // Stop & remove all server jobs
-      for (const id of Object.keys(officeStates)) {
-        await fetch(`/api/job/${id}`, { method: 'DELETE' });
-      }
+      Object.keys(officeStates).forEach(id => stopOfficeSearch(id));
       resolvedOffices = [];
       officeStates    = {};
       renderTable();
@@ -525,19 +423,20 @@ document.addEventListener('DOMContentLoaded', () => {
       tempResolved.forEach(o => uniqueMap[o.id] = o);
       const newResolved = Object.values(uniqueMap);
 
-      // Stop & delete server jobs for offices that are no longer in the list
+      // Clean up deleted ones
       const newIds = new Set(newResolved.map(o => o.id));
-      for (const id of Object.keys(officeStates)) {
+      Object.keys(officeStates).forEach(id => {
         if (!newIds.has(id)) {
-          await fetch(`/api/job/${id}`, { method: 'DELETE' });
+          stopOfficeSearch(id);
           delete officeStates[id];
+          bypassPromptOffices.delete(id);
         }
-      }
+      });
 
-      // Ensure officeStates entries exist for all resolved offices (server state takes priority)
+      // Prepare states
       newResolved.forEach(o => {
         if (!officeStates[o.id]) {
-          officeStates[o.id] = { status: 'idle', slots: [], secondsLeft: 0, isRunning: false, lastError: null };
+          officeStates[o.id] = { status: 'idle', slots: [], secondsLeft: 0, intervalId: null, lastError: null };
         }
       });
 
@@ -567,7 +466,7 @@ document.addEventListener('DOMContentLoaded', () => {
     resultsCount.textContent = `${resolvedOffices.length} office${resolvedOffices.length !== 1 ? 's' : ''} added`;
 
     resolvedOffices.forEach(office => {
-      const state = officeStates[office.id] || { status: 'idle', slots: [], isRunning: false };
+      const state = officeStates[office.id] || { status: 'idle', slots: [], intervalId: null };
       const tr    = document.createElement('tr');
       tr.dataset.officeId = office.id;
 
@@ -603,7 +502,8 @@ document.addEventListener('DOMContentLoaded', () => {
         slotsHTML = `<span style="color:var(--text-muted);font-size:0.8rem;">All dates booked</span>`;
       }
 
-      const actionBtnHTML = state.isRunning
+      const isRunning = !!state.intervalId;
+      const actionBtnHTML = isRunning
         ? `<button class="btn btn-secondary btn-action-stop" style="padding:0.35rem 0.75rem;font-size:0.8rem;">⏹ Stop</button>`
         : `<button class="btn btn-primary btn-action-start" style="padding:0.35rem 0.75rem;font-size:0.8rem;">▶ Search</button>`;
 
@@ -626,7 +526,10 @@ document.addEventListener('DOMContentLoaded', () => {
       const stopBtn  = tr.querySelector('.btn-action-stop');
 
       if (startBtn) {
-        startBtn.addEventListener('click', () => startOfficeSearch(office.id, office.name, office.districtName));
+        startBtn.addEventListener('click', () => {
+          bypassPromptOffices.delete(office.id);
+          startOfficeSearch(office.id);
+        });
       }
       if (stopBtn) {
         stopBtn.addEventListener('click', () => stopOfficeSearch(office.id));
@@ -636,38 +539,123 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
-  // ── Start / Stop (now delegates to server) ────────────────────────────────
-  async function startOfficeSearch(officeId, officeName, districtName) {
+  // ── Office Specific Search & Loops ────────────────────────────────────────
+  async function startOfficeSearch(officeId) {
+    const state = officeStates[officeId];
+    if (!state || state.intervalId) return;
+
+    // Reset error state and clear any stale alerts
+    state.status    = 'searching';
+    state.lastError = null;
+    renderTable();
+
+    await scanOffice(officeId);
+
+    // Setup interval loop
     const secs = Math.max(2, parseInt(timerInput.value) || 10);
-    try {
-      await fetch('/api/job/start', {
-        method : 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body   : JSON.stringify({
-          officeId,
-          officeName,
-          districtName,
-          intervalSecs: secs,
-          recipients  : emailRecipients,
-        }),
-      });
-      // UI update will come from SSE
-    } catch (e) {
-      showToast('Failed to start job: ' + e.message, 'danger');
-    }
+    state.secondsLeft = secs;
+
+    state.intervalId = setInterval(async () => {
+      state.secondsLeft--;
+      if (state.secondsLeft <= 0) {
+        state.secondsLeft = secs;
+        await scanOffice(officeId);
+      } else {
+        const row = resultsTbody.querySelector(`tr[data-office-id="${officeId}"]`);
+        if (row) {
+          const badge = row.querySelector('.status-badge-pill');
+          if (badge) badge.textContent = `Scanning (${state.secondsLeft}s)`;
+        }
+      }
+    }, 1000);
+
+    renderTable();
   }
 
-  async function stopOfficeSearch(officeId) {
+  function stopOfficeSearch(officeId) {
+    const state = officeStates[officeId];
+    if (!state || !state.intervalId) return;
+
+    clearInterval(state.intervalId);
+    state.intervalId = null;
+    state.status     = 'idle';
+    state.secondsLeft = 0;
+    
+    renderTable();
+  }
+
+  async function scanOffice(officeId) {
+    const state  = officeStates[officeId];
+    const office = resolvedOffices.find(o => o.id === officeId);
+    if (!state || !office) return;
+
     try {
-      await fetch('/api/job/stop', {
-        method : 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body   : JSON.stringify({ officeId }),
-      });
-      // UI update will come from SSE
+      const r = await fetch(`/api/available-slots?providerIds=${officeId}&providerNames=${encodeURIComponent(office.name)}`);
+      
+      if (r.status === 403) {
+        const errData = await r.json();
+        if (errData.wafBlocked) {
+          stopOfficeSearch(officeId);
+          cookieBanner.classList.remove('hidden');
+          reloadCaptcha();
+          showToast('WAF captcha detected! Solve CAPTCHA to continue.', 'danger');
+          return;
+        }
+      }
+
+      const d = await r.json();
+      if (!d.ok) throw new Error(d.error || 'Fetch error');
+
+      const result = d.results[0];
+      if (result && result.availableDates && result.availableDates.length > 0) {
+        state.status = 'slots-found';
+        state.slots  = result.availableDates;
+        state.lastError = null;
+        
+        playNotificationSound();
+
+        // Send Email Alert (once per job start cycle)
+        if (!alreadyNotified.has(officeId) && emailRecipients.length > 0) {
+          alreadyNotified.add(officeId);
+          try {
+            await fetch('/api/send-email', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                recipients: emailRecipients,
+                officeName: office.name,
+                availableDates: result.availableDates
+              })
+            });
+            showToast(`📧 Alert email sent for ${office.name}!`, 'success');
+          } catch (err) {
+            console.error('Email alert failed:', err);
+          }
+        }
+
+        // Show Live updates prompt modal ONLY if this office is not bypassed yet
+        if (!bypassPromptOffices.has(officeId)) {
+          stopOfficeSearch(officeId);
+          promptTriggerOfficeId = officeId;
+          modalLivePrompt.classList.remove('hidden');
+        } else {
+          showToast(`New dates found for ${office.name}! Continuing scan loop...`, 'success');
+        }
+
+      } else {
+        state.status = 'no-slots';
+        state.slots  = [];
+        state.lastError = null;
+      }
+
     } catch (e) {
-      showToast('Failed to stop job: ' + e.message, 'danger');
+      console.error(e.message);
+      state.status    = 'error';
+      state.lastError = e.message;
+      showToast(`Scan error: ${e.message}`, 'danger');
     }
+
+    renderTable();
   }
 
   // ── Email Tags ────────────────────────────────────────────────────────────
@@ -713,27 +701,22 @@ document.addEventListener('DOMContentLoaded', () => {
   btnModalClose.addEventListener('click', closeModal);
   modalConfirm.addEventListener('click', e => { if (e.target === modalConfirm) closeModal(); });
 
-  // Live Prompt Modal — "Continue Live Updates"
-  btnLiveContinue.addEventListener('click', async () => {
+  // Live Prompt Modal Controls
+  btnLiveContinue.addEventListener('click', () => {
     modalLivePrompt.classList.add('hidden');
     if (promptTriggerOfficeId) {
-      try {
-        await fetch('/api/job/bypass-prompt', {
-          method : 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body   : JSON.stringify({ officeId: promptTriggerOfficeId }),
-        });
-      } catch (e) {
-        showToast('Failed to continue: ' + e.message, 'danger');
-      }
+      bypassPromptOffices.add(promptTriggerOfficeId);
+      // Reset notify tag so they can receive future emails
+      alreadyNotified.delete(promptTriggerOfficeId);
+      startOfficeSearch(promptTriggerOfficeId);
       promptTriggerOfficeId = null;
     }
   });
 
-  btnLiveCancel.addEventListener('click', async () => {
+  btnLiveCancel.addEventListener('click', () => {
     modalLivePrompt.classList.add('hidden');
     if (promptTriggerOfficeId) {
-      await stopOfficeSearch(promptTriggerOfficeId);
+      stopOfficeSearch(promptTriggerOfficeId);
       promptTriggerOfficeId = null;
     }
   });
