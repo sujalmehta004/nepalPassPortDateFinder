@@ -305,7 +305,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // ── Autocomplete Index Preloading ─────────────────────────────────────────
   async function preloadPlaces() {
-    searchPlacesInput.placeholder = 'Preloading provinces, districts and offices...';
+    searchPlacesInput.placeholder = 'Preloading provinces and districts...';
     searchPlacesInput.disabled    = true;
     searchIndex = [];
 
@@ -344,10 +344,14 @@ document.addEventListener('DOMContentLoaded', () => {
         });
         await Promise.all(districtPromises);
 
-        // Phase 2: Load all offices per district (chunked)
-        searchPlacesInput.placeholder = 'Loading appointment offices… (almost ready)';
+        // Enable search input immediately after districts are ready
+        searchPlacesInput.placeholder = 'Search Province, District or Office… (loading offices)';
+        searchPlacesInput.disabled    = false;
+
+        // Phase 2: Load all offices per district incrementally in background
         const allDistrictEntries = searchIndex.filter(x => x.type === 'district');
-        const CHUNK = 10;
+        const CHUNK = 8;
+        let districtsDone = 0;
 
         for (let i = 0; i < allDistrictEntries.length; i += CHUNK) {
           const chunk = allDistrictEntries.slice(i, i + CHUNK);
@@ -368,13 +372,17 @@ document.addEventListener('DOMContentLoaded', () => {
                   }
                 });
               }
-            } catch (e) { console.error('Office preload error for district', dist.key, e); }
+            } catch (e) { 
+              console.error('Office preload error for district', dist.key, e); 
+            }
           }));
+          districtsDone += chunk.length;
+          const currentOffices = searchIndex.filter(x => x.type === 'office').length;
+          searchPlacesInput.placeholder = `Search... (${currentOffices} offices loaded, ${districtsDone}/${allDistrictEntries.length} districts)`;
         }
 
         const officeCount = searchIndex.filter(x => x.type === 'office').length;
         searchPlacesInput.placeholder = `Search Province, District or Office… (${officeCount} offices ready)`;
-        searchPlacesInput.disabled    = false;
       }
     } catch (e) {
       searchPlacesInput.placeholder = 'Failed to load search index';
