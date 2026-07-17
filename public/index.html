@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Nepal Passport Appointment Finder</title>
+  <link rel="stylesheet" href="style.css">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
+</head>
+<body>
+
+<div class="app-container">
+
+  <!-- ── Header ─────────────────────────────────────── -->
+  <header class="app-header">
+    <div class="header-logo">
+      <span class="logo-icon">🛂</span>
+      <div class="logo-text">
+        <h1>Nepal Passport</h1>
+        <p>Appointment Date Finder</p>
+      </div>
+    </div>
+    <div class="header-right">
+      <div class="session-badge" id="session-badge">
+        <span class="badge-dot" id="badge-dot"></span>
+        <span id="badge-label">Checking session…</span>
+      </div>
+      <div class="timer-controls">
+        <label for="timer-interval">Interval</label>
+        <input type="number" id="timer-interval" min="2" max="300" value="10">
+        <span class="timer-unit">sec</span>
+      </div>
+    </div>
+  </header>
+
+  <!-- ── CAPTCHA Verification Banner ────────────────── -->
+  <div class="cookie-banner hidden" id="cookie-banner">
+    <div class="cookie-banner-icon">🔐</div>
+    <div class="cookie-banner-body">
+      <strong>Verification Required (CAPTCHA)</strong>
+      <p>The passport portal requires solving a security captcha to continue. Type the characters shown below.</p>
+      
+      <div class="captcha-box" id="captcha-box">
+        <div class="captcha-img-wrap">
+          <img id="captcha-img" src="/api/captcha.gif" alt="CAPTCHA">
+          <button id="btn-refresh-captcha" class="btn-refresh-text">🔄 Refresh Image</button>
+        </div>
+        <div class="captcha-input-row">
+          <input type="text" id="captcha-answer" placeholder="Type captcha text..." autocomplete="off">
+          <button id="btn-submit-captcha" class="btn btn-primary">Submit</button>
+        </div>
+      </div>
+
+      <details class="how-to">
+        <summary>Alternative: Paste Browser Cookies manually</summary>
+        <div class="cookie-input-row" style="margin-top: 0.5rem;">
+          <textarea id="cookie-input" rows="2" placeholder="jwt=...; rtk=...; x-bni-fpc=...; x-bni-rncf=..."></textarea>
+          <button id="btn-apply-cookie" class="btn btn-secondary">Apply</button>
+        </div>
+      </details>
+    </div>
+  </div>
+
+  <!-- ── Tab Navigation ──────────────────────────────── -->
+  <div class="tab-navigation">
+    <button class="tab-btn active" data-tab="tab-locations">📍 Office Selection</button>
+    <button class="tab-btn" data-tab="tab-notifications">📧 Email Settings</button>
+  </div>
+
+  <main class="main-content">
+
+    <!-- ── Tab: Locations ────────────────────────────── -->
+    <div class="tab-content" id="tab-locations">
+      <section class="card">
+        <h2>🔍 Search &amp; Add Places to Monitor</h2>
+        <p class="card-desc">Type the name of any Province, District, or Office. Select it to add it to the table.</p>
+        
+        <!-- Search bar input -->
+        <div class="search-container">
+          <div class="search-input-wrap">
+            <span class="search-icon">🔍</span>
+            <input type="text" id="search-places-input" placeholder="Type Province, District, or Office name (e.g. Bagmati, Panchthar, Jhapa)..." disabled>
+          </div>
+          <!-- Autocomplete results dropdown -->
+          <div class="search-suggestions hidden" id="search-suggestions">
+            <!-- Results populated dynamically -->
+          </div>
+        </div>
+
+        <!-- Selected monitored places section -->
+        <div class="monitored-places-section">
+          <h3>📌 Monitored Places</h3>
+          <div class="monitored-tags" id="monitored-tags">
+            <span class="no-tags-msg">No places selected yet. Search above to add.</span>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- ── Tab: Notifications ────────────────────────── -->
+    <div class="tab-content hidden" id="tab-notifications">
+      <section class="card">
+        <h2>📧 Email Recipients</h2>
+        <p class="card-desc">Add emails that will receive instant alerts when a slot is found.</p>
+        <div class="email-tags" id="email-tags">
+          <!-- Populated dynamically -->
+        </div>
+        <div class="email-add-row">
+          <input type="email" id="email-input" placeholder="Add email address…">
+          <button id="btn-add-email" class="btn btn-secondary">+ Add</button>
+        </div>
+      </section>
+    </div>
+
+    <!-- ── Results Table ───────────────────────────────── -->
+    <section class="results-section">
+      <div class="results-header">
+        <h2>📅 Monitored Offices &amp; Dates</h2>
+        <span class="results-count" id="results-count">0 offices added</span>
+      </div>
+
+      <div class="table-responsive" id="results-table-container">
+        <table class="results-table">
+          <thead>
+            <tr>
+              <th>Office</th>
+              <th>District</th>
+              <th>Status</th>
+              <th>Available Slots &amp; Times</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody id="results-tbody">
+            <tr>
+              <td colspan="5" class="table-empty-state">
+                Search and add places above to begin.
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+  </main>
+</div>
+
+<!-- ── Slot Booking Confirmation Modal ─────────────── -->
+<div id="modal-confirm" class="modal hidden">
+  <div class="modal-content">
+    <button class="close-btn" id="btn-close-modal">✕</button>
+    <div class="modal-icon">✅</div>
+    <h3>Slot Selected</h3>
+    <div class="selection-summary">
+      <div class="summary-row"><span class="summary-label">Office</span><span id="summary-office">-</span></div>
+      <div class="summary-row"><span class="summary-label">Date</span><span id="summary-date">-</span></div>
+      <div class="summary-row"><span class="summary-label">Time</span><span id="summary-time">-</span></div>
+    </div>
+    <p class="modal-note">💡 Go to the <a href="https://online.nepalpassport.gov.np/application/integrated-enrollment" target="_blank">official portal</a> to finish booking.</p>
+    <button id="btn-modal-close" class="btn btn-primary btn-full">Close</button>
+  </div>
+</div>
+
+<!-- ── Live Update Prompt Modal ────────────────────── -->
+<div id="modal-live-prompt" class="modal hidden">
+  <div class="modal-content">
+    <div class="modal-icon">🔔</div>
+    <h3>Appointment Date Found!</h3>
+    <p style="margin-bottom: 1.25rem; font-size: 0.95rem; line-height: 1.5; color: var(--text-secondary);">
+      We found available appointment slots. Would you like to keep updating live date, or pause the search?
+    </p>
+    <div style="display: flex; flex-direction: column; gap: 0.75rem;">
+      <button id="btn-live-continue" class="btn btn-primary">Continue Live Updates</button>
+      <button id="btn-live-cancel" class="btn btn-secondary">Pause Search</button>
+    </div>
+  </div>
+</div>
+
+<!-- ── Notification Toast ────────────────────────────── -->
+<div id="toast" class="toast hidden"></div>
+
+<script src="app.js"></script>
+</body>
+</html>

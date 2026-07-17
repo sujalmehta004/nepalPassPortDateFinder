@@ -1,0 +1,16 @@
+{
+  "name": "passport-date-finder",
+  "version": "1.0.0",
+  "description": "Appointment location and available date tracker",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "axios": "^1.7.2",
+    "cors": "^2.8.5",
+    "dotenv": "^17.4.2",
+    "express": "^4.19.2",
+    "nodemailer": "^9.0.3"
+  }
+}
